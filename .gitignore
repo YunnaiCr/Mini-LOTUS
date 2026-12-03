@@ -1,4 +1,4 @@
-__pycache__/
+﻿__pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
@@ -9,3 +9,4 @@ dist/
 .DS_Store
 out/
 *.log
+*.tgz
