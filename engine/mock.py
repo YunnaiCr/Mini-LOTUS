@@ -1,4 +1,4 @@
-"""MockEngine：不需要 GPU 的确定性假引擎。
+﻿"""MockEngine：不需要 GPU 的确定性假引擎。
 
 用途
 ----
@@ -94,6 +94,7 @@ class MockEngine:
         schema: JSON,
         *,
         max_new_tokens: int = 64,
+        concurrency: int = 32,
     ) -> list[GenerationResult]:
         results: list[GenerationResult] = []
         for prompt in prompts:
@@ -147,3 +148,4 @@ class MockEngine:
                 )
             )
         return results
+
