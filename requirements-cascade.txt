@@ -1,0 +1,14 @@
+# 成员 C（Cascade 代理模型级联）可选深度学习依赖
+# 说明：离线单测与核心接口零依赖，仅运行真实 GPU 代理模型与画图时需要安装以下依赖。
+# RTX 4070 (CUDA) 推荐先安装带 CUDA 的 PyTorch，例如：
+#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+
+torch>=2.2.0
+transformers>=4.44.0
+accelerate>=0.33.0
+sentencepiece>=0.2.0
+# 若需对比双塔 EmbeddingScorer（BAAI/bge-m3），可取消下方注释：
+# sentence-transformers>=3.0.0
+matplotlib>=3.8.0
+pandas>=2.0.0
+pyarrow>=14.0.0
