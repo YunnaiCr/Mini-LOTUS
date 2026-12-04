@@ -70,3 +70,17 @@ def __call__(rows, query, threshold) -> RouteResult
 2. `ops/sem_filter.py` / `ops/sem_agg.py`
 3. `engine/metrics.py`：输出双层指标（`new_tokens` + 墙钟）
 4. 接入 B / C 的 stub，跑通 Exp1–4
+
+## 同步到 GPU 机器（服务器无 GitHub 访问）
+
+GB10_3 的 IPv4 出站被限制，GitHub 只有 IPv4 地址，**远端直接 git pull 会超时**。
+因此采用 git bundle：把仓库（含全部历史）打成单文件传过去，服务器上不落任何凭据。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\sync_remote.ps1
+# 或指定机器
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\sync_remote.ps1 -Remote GB10_1
+```
+
+流程：本地 git bundle create --all → scp → 远端首次 clone、之后 etch + merge --ff-only。
+GitHub 只用于多人协作与备份，推送始终在本地 Windows 完成。
