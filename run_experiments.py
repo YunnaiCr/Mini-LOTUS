@@ -1,0 +1,229 @@
+"""Exp1–4 一键运行（A10）。
+
+四个配置（每次只加一个变量）::
+
+    Exp1  关缓存 + 不重排 + 不级联     ← 需要 --disable-radix-cache 的服务
+    Exp2  开缓存 + 不重排 + 不级联
+    Exp3  开缓存 + 重排   + 不级联
+    Exp4  开缓存 + 重排   + 级联
+
+用法::
+
+    # 离线自测（MockEngine，秒出）
+    python run_experiments.py --exp 2 --mock --limit 50
+
+    # 真实引擎
+    python run_experiments.py --exp 3 --data ~/yn_workspace/data/amazon-vg/wide.parquet \
+        --limit 400 --concurrency 8 --out results.jsonl
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+from baselines.reorder_baseline import sort_by_context
+from baselines.router_baseline import keyword_router
+from engine.client import SGLangClient, SGLangConfig
+from engine.metrics import RecordingEngine, RunMetrics, Timer
+from engine.mock import MockEngine
+from ops.sem_filter import make_filter_spec, sem_filter
+
+DEFAULT_PREDICATE = "这条评论是否在表达负面评价（对商品或服务的整体不满）"
+
+EXPERIMENTS: dict[int, dict[str, Any]] = {
+    1: {
+        "name": "Exp1 baseline",
+        "use_ggr": False,
+        "use_cascade": False,
+        "flush_cache": False,
+        "note": "需用 --disable-radix-cache 启动的服务",
+    },
+    2: {
+        "name": "Exp2 +SGLang cache",
+        "use_ggr": False,
+        "use_cascade": False,
+        "flush_cache": True,
+        "note": "开缓存、原始顺序",
+    },
+    3: {
+        "name": "Exp3 +GGR reorder",
+        "use_ggr": True,
+        "use_cascade": False,
+        "flush_cache": True,
+        "note": "基线排序器（待 B 替换）",
+    },
+    4: {
+        "name": "Exp4 +GGR +Cascade",
+        "use_ggr": True,
+        "use_cascade": True,
+        "flush_cache": True,
+        "note": "基线排序 + 关键词级联（待 B/C 替换）",
+    },
+}
+
+
+def binary_metrics(pred: Sequence[bool], truth: Sequence[bool]) -> dict[str, Any]:
+    """二分类指标（positive 类 = 谓词命中）。"""
+    tp = sum(1 for p, t in zip(pred, truth) if p and t)
+    fp = sum(1 for p, t in zip(pred, truth) if p and not t)
+    fn = sum(1 for p, t in zip(pred, truth) if not p and t)
+    tn = sum(1 for p, t in zip(pred, truth) if not p and not t)
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    accuracy = (tp + tn) / max(len(pred), 1)
+    return {
+        "tp": tp, "fp": fp, "fn": fn, "tn": tn,
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(f1, 4),
+        "accuracy": round(accuracy, 4),
+    }
+
+
+def build_engine(args: argparse.Namespace):
+    if args.mock:
+        return MockEngine()
+    return SGLangClient(
+        SGLangConfig(base_url=args.base_url, max_new_tokens=args.max_new_tokens)
+    )
+
+
+def run(
+    exp: int,
+    df: Any,
+    *,
+    engine: Any,
+    col: str = "review_text",
+    predicate: str = DEFAULT_PREDICATE,
+    context_cols: Sequence[str] = (),
+    concurrency: int = 8,
+    max_new_tokens: int = 16,
+    truth_col: str | None = "sentiment",
+    truth_value: str = "negative",
+) -> RunMetrics:
+    """跑一个实验配置，返回该次的指标。"""
+    cfg = EXPERIMENTS[exp]
+    rec = RecordingEngine(engine)
+
+    if cfg["flush_cache"] and hasattr(engine, "flush_cache"):
+        engine.flush_cache()
+
+    spec = make_filter_spec(predicate, text_col=col, context_cols=tuple(context_cols))
+    metrics = RunMetrics(
+        name=cfg["name"],
+        config={
+            "exp": exp,
+            "use_ggr": cfg["use_ggr"],
+            "use_cascade": cfg["use_cascade"],
+            "concurrency": concurrency,
+            "max_new_tokens": max_new_tokens,
+            "n_rows": len(df),
+            "predicate": predicate,
+        },
+    )
+
+    with Timer() as timer:
+        mask = sem_filter(
+            df, col, predicate,
+            spec=spec,
+            engine=rec,
+            use_ggr=cfg["use_ggr"],
+            reorderer=sort_by_context if cfg["use_ggr"] else None,
+            use_cascade=cfg["use_cascade"],
+            router=keyword_router if cfg["use_cascade"] else None,
+            concurrency=concurrency,
+            max_new_tokens=max_new_tokens,
+            return_mask=True,
+        )
+
+    metrics.wall_s = timer.elapsed
+    metrics.n_rows = len(df)
+    metrics.add(rec.results)
+
+    if truth_col and truth_col in getattr(df, "columns", []):
+        truth = [bool(v) for v in df[truth_col].eq(truth_value).tolist()]
+        metrics.accuracy = binary_metrics([bool(v) for v in mask.tolist()], truth)
+
+    return metrics
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Exp1–4 一键运行")
+    parser.add_argument("--exp", type=int, choices=sorted(EXPERIMENTS), default=None)
+    parser.add_argument("--data", help="宽表 parquet 路径（--mock 时可不填）")
+    parser.add_argument("--mock", action="store_true", help="用 MockEngine 离线自测")
+    parser.add_argument("--limit", type=int, default=400, help="取前 N 行")
+    parser.add_argument("--concurrency", type=int, default=8)
+    parser.add_argument("--max-new-tokens", type=int, default=16)
+    parser.add_argument("--col", default="review_text")
+    parser.add_argument("--predicate", default=DEFAULT_PREDICATE)
+    parser.add_argument("--context-cols", default="main_category,store,categories")
+    parser.add_argument("--truth-col", default="sentiment")
+    parser.add_argument("--truth-value", default="negative")
+    parser.add_argument("--base-url", default="http://127.0.0.1:30000")
+    parser.add_argument("--out", default="results.jsonl", help="JSONL 输出路径")
+    parser.add_argument("--list", action="store_true", help="只列出四个实验配置")
+    args = parser.parse_args(argv)
+
+    if args.list:
+        for k, v in EXPERIMENTS.items():
+            print(f"Exp{k}: {v['name']:<24} ggr={v['use_ggr']!s:<5} "
+                  f"cascade={v['use_cascade']!s:<5} {v['note']}")
+        return 0
+
+    if args.exp is None:
+        parser.error("必须指定 --exp（或先用 --list 看配置）")
+
+    import pandas as pd  # 延迟导入
+
+    if args.mock:
+        rows = [
+            {"parent_asin": f"P{i % 5:02d}", "main_category": "数码" if i % 2 else "家居",
+             "store": f"S{i % 3}", "categories": "C1|C2",
+             "review_text": ("logistics was terrible " if i % 4 == 0 else "great product ") * 20,
+             "sentiment": "negative" if i % 4 == 0 else "positive"}
+            for i in range(args.limit)
+        ]
+        df = pd.DataFrame(rows)
+    else:
+        if not args.data:
+            parser.error("非 --mock 模式必须提供 --data")
+        path = Path(args.data).expanduser()
+        df = pd.read_parquet(path).head(args.limit)
+
+    context_cols = tuple(c for c in args.context_cols.split(",") if c)
+    if not args.mock:
+        context_cols = tuple(c for c in context_cols if c in df.columns)
+
+    engine = build_engine(args)
+    if not args.mock and not engine.health():
+        print(f"服务不可用：{args.base_url}")
+        return 1
+
+    metrics = run(
+        args.exp, df,
+        engine=engine,
+        col=args.col,
+        predicate=args.predicate,
+        context_cols=context_cols,
+        concurrency=args.concurrency,
+        max_new_tokens=args.max_new_tokens,
+        truth_col=args.truth_col,
+        truth_value=args.truth_value,
+    )
+    record = metrics.to_dict()
+    print(json.dumps(record, ensure_ascii=False, indent=2))
+    if args.out:
+        metrics.write(args.out)
+        print(f"\n已追加到 {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
