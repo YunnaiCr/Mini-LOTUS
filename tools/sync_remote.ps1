@@ -1,4 +1,4 @@
-# Sync the repo to a remote host without network access or credentials on the server.
+﻿# Sync the repo to a remote host without network access or credentials on the server.
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\sync_remote.ps1
@@ -31,16 +31,17 @@ cd $Dest
 if [ ! -d mini-lotus/.git ]; then
   rm -rf mini-lotus
   git clone -q /tmp/mini-lotus.bundle mini-lotus
-  echo "  -> cloned"
+  echo "  cloned"
 fi
 cd mini-lotus
 BR=`$(git rev-parse --abbrev-ref HEAD)
 git fetch -q /tmp/mini-lotus.bundle "refs/heads/`$BR:refs/remotes/bundle/`$BR"
 git merge -q --ff-only "bundle/`$BR"
-echo "  -> synced"
+echo "  synced"
 git log --oneline -1
 "@
     ssh $Remote $remoteCmd
 } finally {
     Pop-Location
 }
+
