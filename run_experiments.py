@@ -1,4 +1,4 @@
-"""Exp1–4 一键运行（A10）。
+﻿"""Exp1–4 一键运行（A10）。
 
 四个配置（每次只加一个变量）::
 
@@ -30,10 +30,10 @@ from baselines.router_baseline import keyword_router
 from engine.client import SGLangClient, SGLangConfig
 from engine.metrics import RecordingEngine, RunMetrics, Timer
 from engine.mock import MockEngine
-from ggr import ggr_reorder
+from ggr import ggr_reorder, ggr_reorder_full
 from ops.sem_filter import make_filter_spec, sem_filter
 
-REORDERERS = {"ggr": ggr_reorder, "baseline": sort_by_context}
+REORDERERS = {"ggr": ggr_reorder, "ggr-full": ggr_reorder_full, "baseline": sort_by_context}
 
 DEFAULT_PREDICATE = "这条评论是否在表达负面评价（对商品或服务的整体不满）"
 
@@ -241,4 +241,5 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
 
