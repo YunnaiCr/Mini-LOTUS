@@ -32,10 +32,16 @@ from collections import defaultdict
 from typing import Any, Callable, Mapping, Sequence
 
 from interfaces import ReorderPlan, validate_reorder_plan
-from ggr.stats import cell_to_str, discover_fd_rules, expand_fd_rules
+from ggr.stats import (
+    cell_to_str,
+    detect_multi_dim_overlap,
+    discover_fd_rules,
+    expand_fd_rules,
+)
 
 __all__ = [
     "ggr_reorder",
+    "ggr_reorder_auto",
     "ggr_reorder_full",
     "make_ggr_reorderer",
     "compute_phc",
@@ -184,16 +190,13 @@ def _fallback_column_order_for_subtable(
                     ordered.append(c)
             break
 
-        ordered.append(best)
-        remaining.remove(best)
+        # 将 best 与其 FD 依赖列作为一个团块，按子表基数升序排列（低基数放外层以保护跨组边界前缀）
         inferred = [d for d in fd_closure.get(best, ()) if d in remaining]
-        inferred.sort(
-            key=lambda d: (scores[d], -cards[d], -orig_pos[d]),
-            reverse=True,
-        )
-        for d in inferred:
-            ordered.append(d)
-            remaining.remove(d)
+        bundle = [best, *inferred]
+        bundle.sort(key=lambda c: (cards[c], -scores[c], orig_pos[c]))
+        for c in bundle:
+            ordered.append(c)
+            remaining.remove(c)
 
     return tuple(ordered)
 
@@ -373,6 +376,9 @@ def ggr_reorder(
     fd_rules: Mapping[str, Sequence[str]] | None = None,
     *,
     enable_field_reorder: bool = False,
+    field_order_mode: str | None = None,
+    min_overlap_ratio: float = 0.15,
+    min_field_reorder_gain: float = 0.02,
     auto_discover_fd: bool = False,
     max_row_depth: int | None = 4,
     max_col_depth: int | None = 2,
@@ -385,10 +391,19 @@ def ggr_reorder(
         rows: 表行数据（0..n-1，只读不修改）。
         cols: 参与重排的字段名。
         fd_rules: 函数依赖字典，如 ``{"parent_asin": ["categories", "store"]}``。
-        enable_field_reorder: 是否启用逐行动态列重排（输出 ``field_order``）。
-            默认 ``False``，严格遵守 ``docs/接口说明.md`` 第一阶段
-            ``field_order=None`` 的约定；置为 ``True`` 即启用完整 MLSys 2025
-            Algorithm 1 逐行动态列重排。
+        enable_field_reorder: 向后兼容的布尔开关；当 ``field_order_mode`` 为 ``None`` 时，
+            ``False`` 等价于 ``"off"``（默认，遵守阶段一 ``field_order=None`` 约定），
+            ``True`` 等价于 ``"on"``。
+        field_order_mode: 逐行字段重排模式，可选：
+            * ``"off"``（默认）：阶段一固定列序模式，返回 ``field_order=None``；
+            * ``"auto"``：先通过 :func:`ggr.stats.detect_multi_dim_overlap` 检测多维重叠，
+              若判定为星型/层级结构直接走固定列序；若检测到多维重叠则跑动态列重排，
+              并用 :func:`compute_phc` 对拍，仅当相对固定列序增益达到
+              ``min_field_reorder_gain`` 时才启用 ``field_order``，避免星型表劣化；
+            * ``"on"``：强制运行完整 MLSys 2025 Algorithm 1 逐行动态列重排（用于消融实验）。
+        min_overlap_ratio: ``"auto"`` 模式下触发动态列重排的最小跨列碎片化占比，默认 ``0.15``。
+        min_field_reorder_gain: ``"auto"`` 模式下启用 ``field_order`` 所需的最小 PHC 相对增益，
+            默认 ``0.02``（即至少提升 2% 才开启，否则安全回退为 ``field_order=None``）。
         auto_discover_fd: 当 ``fd_rules`` 为 ``None`` 时，是否自动从数据中发现严格 FD。
         max_row_depth: 行方向递归（分组）上限（论文 6.5 节默认 4）；``None`` 不限制。
         max_col_depth: 列方向递归上限（论文 6.5 节默认 2）；``None`` 不限制。
@@ -400,25 +415,34 @@ def ggr_reorder(
     Returns:
         合法的 :class:`interfaces.ReorderPlan`。
     """
+    if field_order_mode is None:
+        mode = "on" if enable_field_reorder else "off"
+    else:
+        if field_order_mode not in ("off", "auto", "on"):
+            raise ValueError(
+                f"不支持的 field_order_mode: {field_order_mode!r}，应为 'off' / 'auto' / 'on'"
+            )
+        mode = field_order_mode
+
     n = len(rows)
     unique_cols = tuple(dict.fromkeys(cols))
 
     if n == 0:
         return ReorderPlan(
             row_order=(),
-            field_order=() if enable_field_reorder else None,
+            field_order=() if mode == "on" else None,
         )
 
     if n == 1:
         return ReorderPlan(
             row_order=(0,),
-            field_order=(unique_cols,) if enable_field_reorder else None,
+            field_order=(unique_cols,) if mode == "on" else None,
         )
 
     if not unique_cols:
         return ReorderPlan(
             row_order=tuple(range(n)),
-            field_order=tuple(() for _ in range(n)) if enable_field_reorder else None,
+            field_order=tuple(() for _ in range(n)) if mode == "on" else None,
         )
 
     effective_fd = fd_rules
@@ -429,8 +453,7 @@ def ggr_reorder(
     vals, lens_sq = _build_matrices(rows, unique_cols, length_mode=length_mode)
     all_row_ids = list(range(n))
 
-    if not enable_field_reorder:
-        # 阶段一固定列序模式：按给定 cols 构造最优前缀分组 + 高收益组优先
+    def _run_fixed() -> ReorderPlan:
         ordered_rows = _fixed_order_trie_sort(
             all_row_ids, unique_cols, 0, vals, lens_sq, fd_closure, set()
         )
@@ -438,27 +461,71 @@ def ggr_reorder(
         validate_reorder_plan(plan, n)
         return plan
 
-    # 预先计算每列全局基数：FD 捆绑列在组内全为常量，将低基数列放外层可兼顾跨组边界前缀复用
-    global_cards: dict[str, int] = {c: len(set(vals[c])) for c in unique_cols}
+    def _run_dynamic() -> ReorderPlan:
+        global_cards: dict[str, int] = {c: len(set(vals[c])) for c in unique_cols}
+        scheduled = _ggr_recursive_dynamic(
+            all_row_ids,
+            unique_cols,
+            vals,
+            lens_sq,
+            fd_closure,
+            global_cards,
+            col_depth=0,
+            max_row_depth=max_row_depth,
+            max_col_depth=max_col_depth,
+            early_stop_threshold=early_stop_threshold,
+        )
+        plan = ReorderPlan(
+            row_order=tuple(r for r, _ in scheduled),
+            field_order=tuple(f for _, f in scheduled),
+        )
+        validate_reorder_plan(plan, n)
+        return plan
 
-    # 完整论文 GGR 模式（Algorithm 1：行重排 + 逐行动态列重排）
-    scheduled = _ggr_recursive_dynamic(
-        all_row_ids,
+    if mode == "off":
+        return _run_fixed()
+
+    if mode == "on":
+        return _run_dynamic()
+
+    # mode == "auto": 先查表结构是否具备多维重叠，再以精确 PHC 增益作为防劣化闸门
+    report = detect_multi_dim_overlap(
+        rows,
         unique_cols,
-        vals,
-        lens_sq,
-        fd_closure,
-        global_cards,
-        col_depth=0,
-        max_row_depth=max_row_depth,
-        max_col_depth=max_col_depth,
-        early_stop_threshold=early_stop_threshold,
+        fd_rules=effective_fd,
+        min_fragmentation_ratio=min_overlap_ratio,
     )
-    row_order = tuple(r for r, _ in scheduled)
-    field_order = tuple(f for _, f in scheduled)
-    plan = ReorderPlan(row_order=row_order, field_order=field_order)
-    validate_reorder_plan(plan, n)
-    return plan
+    fixed_plan = _run_fixed()
+    if not report.should_enable:
+        return fixed_plan
+
+    dynamic_plan = _run_dynamic()
+    phc_fixed = compute_phc(rows, unique_cols, fixed_plan, length_mode=length_mode)
+    phc_dynamic = compute_phc(rows, unique_cols, dynamic_plan, length_mode=length_mode)
+    if phc_fixed == 0:
+        return dynamic_plan if phc_dynamic > 0 else fixed_plan
+    if phc_dynamic >= phc_fixed * (1.0 + min_field_reorder_gain):
+        return dynamic_plan
+    return fixed_plan
+
+
+def ggr_reorder_auto(
+    rows: Sequence[Mapping[str, Any]],
+    cols: Sequence[str],
+    fd_rules: Mapping[str, Sequence[str]] | None = None,
+) -> ReorderPlan:
+    """快捷入口：带多维重叠判据与防劣化回退的自适应 GGR 重排。
+
+    在星型/层级宽表上自动保持 ``field_order=None``（零劣化）；
+    在多维部分重叠表（论文 Fig. 1b）上自动启用逐行 ``field_order``。
+    """
+    return ggr_reorder(
+        rows,
+        cols,
+        fd_rules,
+        field_order_mode="auto",
+        auto_discover_fd=True,
+    )
 
 
 def ggr_reorder_full(
@@ -466,12 +533,16 @@ def ggr_reorder_full(
     cols: Sequence[str],
     fd_rules: Mapping[str, Sequence[str]] | None = None,
 ) -> ReorderPlan:
-    """快捷入口：完整 MLSys 2025 GGR（启用逐行动态列重排 + 自动 FD 发现）。"""
+    """快捷入口：强制开启完整 MLSys 2025 GGR（逐行动态列重排 + 自动 FD 发现，论文默认 depth=4/2）。
+
+    注意：在纯星型/层级结构宽表上，强制开启逐行 ``field_order`` 可能因跨商品边界切换
+    导致 PHC 略低于最优固定列序；生产/集成场景推荐使用 :func:`ggr_reorder_auto`。
+    """
     return ggr_reorder(
         rows,
         cols,
         fd_rules,
-        enable_field_reorder=True,
+        field_order_mode="on",
         auto_discover_fd=True,
     )
 
@@ -480,6 +551,9 @@ def make_ggr_reorderer(
     *,
     fd_rules: Mapping[str, Sequence[str]] | None = None,
     enable_field_reorder: bool = False,
+    field_order_mode: str | None = None,
+    min_overlap_ratio: float = 0.15,
+    min_field_reorder_gain: float = 0.02,
     auto_discover_fd: bool = False,
     max_row_depth: int | None = 4,
     max_col_depth: int | None = 2,
@@ -502,6 +576,9 @@ def make_ggr_reorderer(
             cols,
             merged_fd,
             enable_field_reorder=enable_field_reorder,
+            field_order_mode=field_order_mode,
+            min_overlap_ratio=min_overlap_ratio,
+            min_field_reorder_gain=min_field_reorder_gain,
             auto_discover_fd=auto_discover_fd,
             max_row_depth=max_row_depth,
             max_col_depth=max_col_depth,
@@ -525,6 +602,15 @@ def compute_phc(
     相邻两条请求 ``pos - 1`` 与 ``pos`` 从第 0 个字段起逐位比对：
     必须**列名与单元格值同时精确一致**（因为 prompt 按 ``列名：值`` 拼装）才算命中，
     遇首个不匹配即止，命中列的贡献为 ``len^2``。
+
+    口径说明（与 :class:`ops.prompts.PrefixStats` 的区别，切勿直接混比）
+    ------------------------------------------------------------------
+    * 本函数（``compute_phc``）：**论文算法目标口径**——仅统计表格单元格级的连续精确匹配，
+      按长度**平方加权**（反映 Transformer prefill 阶段 $O(L^2)$ 理论计算量），
+      且**不包含** ``PromptSpec.head`` 固定头，也不允许单元格内部子串部分命中；
+    * :class:`ops.prompts.PrefixStats`：**工程字符级前缀复用口径**——对拼装后的完整 Prompt
+      字符串做逐字符最长公共前缀统计，采用**线性字符数**且**包含** ``PromptSpec.head``
+      固定头，用于估算近似 Token 级的 Prefix Cache 命中率（PHR）。
     """
     n = len(rows)
     if n <= 1:

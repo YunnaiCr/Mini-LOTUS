@@ -20,11 +20,13 @@ from typing import Any, Mapping, Sequence
 
 __all__ = [
     "ColumnStats",
+    "OverlapReport",
     "cell_to_str",
     "analyze_table",
     "expand_fd_rules",
     "discover_fd_rules",
     "recommend_column_order",
+    "detect_multi_dim_overlap",
 ]
 
 
@@ -309,3 +311,187 @@ def recommend_column_order(
             remaining.remove(d)
 
     return tuple(ordered)
+
+
+@dataclass(frozen=True)
+class OverlapReport:
+    """多维重叠结构诊断报告，用于判断表是否适合开启逐行 ``field_order``。
+
+    核心数学指标——**跨桶碎片化 PHC（fragmented_phc）**：
+    选定固定列序的首列 ``anchor_col`` 后，对于任意其他列 ``c``，比较：
+      * ``U(c)``：若将 ``c`` 单独置于首列时的精确单列 PHC（平方加权）；
+      * ``W(c | anchor)``：按 ``anchor_col`` 分桶后，各桶内 ``c`` 仍能保留的精确 PHC。
+    差值 ``U(c) - W(c | anchor)`` 即固定列序因 ``anchor_col`` 切分而打散的共享收益：
+      * 在星型/层级宽表（如 ``main_category <- store <- parent_asin``）中，
+        子实体严格落入同一父桶，碎片化占比 ``fragmentation_ratio ≈ 0``，不应开启 ``field_order``；
+      * 在多维部分重叠表（论文 Fig. 1b / RAG 多证据列）中，不同列的共享块互相打散，
+        ``fragmentation_ratio`` 显著高于阈值，适合开启逐行 ``field_order``。
+    """
+
+    anchor_col: str | None
+    best_anchor_col: str | None
+    anchor_phc: int
+    fragmented_phc: int
+    fragmentation_ratio: float
+    best_anchor_fragmentation_ratio: float
+    has_multi_dim_overlap: bool
+    should_enable: bool
+    reason: str
+
+
+def _exact_single_col_phc(values: Sequence[str]) -> int:
+    counts = Counter(values)
+    return sum((len(v) * len(v)) * (cnt - 1) for v, cnt in counts.items() if cnt > 1)
+
+
+def _fragmented_phc_under_anchor(
+    anchor_vals: Sequence[str],
+    other_cols: Sequence[str],
+    col_values: Mapping[str, Sequence[str]],
+) -> tuple[int, int, float]:
+    """计算以 ``anchor_vals`` 作为固定首列时，其余列被拆散的精确 PHC 总量与占比。"""
+    anchor_phc = _exact_single_col_phc(anchor_vals)
+    buckets: dict[str, list[int]] = defaultdict(list)
+    for i, av in enumerate(anchor_vals):
+        buckets[av].append(i)
+
+    total_frag = 0
+    for c in other_cols:
+        vals = col_values[c]
+        full_phc = _exact_single_col_phc(vals)
+        if full_phc == 0:
+            continue
+        within_phc = 0
+        for idxs in buckets.values():
+            if len(idxs) <= 1:
+                continue
+            sub_counts = Counter(vals[i] for i in idxs)
+            within_phc += sum(
+                (len(v) * len(v)) * (cnt - 1) for v, cnt in sub_counts.items() if cnt > 1
+            )
+        total_frag += max(full_phc - within_phc, 0)
+
+    denom = anchor_phc + total_frag
+    ratio = total_frag / denom if denom > 0 else 0.0
+    return anchor_phc, total_frag, ratio
+
+
+def detect_multi_dim_overlap(
+    rows: Sequence[Mapping[str, Any]],
+    cols: Sequence[str],
+    *,
+    fd_rules: Mapping[str, Sequence[str]] | None = None,
+    min_fragmentation_ratio: float = 0.15,
+) -> OverlapReport:
+    """检测输入宽表是否具有“多维部分重叠”特征，决定是否启用逐行 ``field_order``。
+
+    判据说明：
+      1. 计算给定固定列序首列 ``cols[0]`` 下的跨桶碎片化占比 ``fragmentation_ratio``；
+      2. 同时以表统计推荐的最佳单列作为最优锚点，计算 ``best_anchor_fragmentation_ratio``：
+         * 若连最优固定锚点下碎片化占比仍 ``>= min_fragmentation_ratio``，说明表存在
+           论文 Fig. 1b 型**多维部分重叠**，任何固定列序都有显著损失，建议开启 ``field_order``；
+         * 若最优固定锚点下碎片化占比极低（星型/层级宽表），但给定 ``cols[0]`` 严重失配
+           （例如把高基数文本列误放第 0 位导致 ``fragmentation_ratio >= min_fragmentation_ratio``），
+           同样允许启用 ``field_order`` 以修正列序；
+         * 若两者均低于阈值，说明当前固定列序已能完整捕获共享前缀，应保持 ``field_order=None``。
+    """
+    unique_cols = tuple(dict.fromkeys(cols))
+    n = len(rows)
+    if n <= 1 or len(unique_cols) <= 1:
+        return OverlapReport(
+            anchor_col=unique_cols[0] if unique_cols else None,
+            best_anchor_col=unique_cols[0] if unique_cols else None,
+            anchor_phc=0,
+            fragmented_phc=0,
+            fragmentation_ratio=0.0,
+            best_anchor_fragmentation_ratio=0.0,
+            has_multi_dim_overlap=False,
+            should_enable=False,
+            reason="行数或列数不足（<=1），无需动态列重排",
+        )
+
+    col_values: dict[str, list[str]] = {
+        c: [cell_to_str(row.get(c)) for row in rows] for c in unique_cols
+    }
+
+    # 全表只有 1 个常数值的列不会切分任何行，先剔除以避免掩盖后续列间的多维重叠
+    non_const_cols = [c for c in unique_cols if len(set(col_values[c])) > 1]
+    if len(non_const_cols) <= 1:
+        return OverlapReport(
+            anchor_col=unique_cols[0],
+            best_anchor_col=unique_cols[0],
+            anchor_phc=0,
+            fragmented_phc=0,
+            fragmentation_ratio=0.0,
+            best_anchor_fragmentation_ratio=0.0,
+            has_multi_dim_overlap=False,
+            should_enable=False,
+            reason="非常数列不足 2 列，固定列序已最优，无需动态列重排",
+        )
+
+    # 给定固定列序的第一个非常数列作为锚点，计算跨桶碎片化
+    given_anchor = non_const_cols[0]
+    other_given = [c for c in non_const_cols if c != given_anchor]
+    anchor_phc, frag_phc, frag_ratio = _fragmented_phc_under_anchor(
+        col_values[given_anchor], other_given, col_values
+    )
+
+    # 在所有具备重复收益的非常数列中，找能使跨桶碎片化最小的“最优固定首列”（对应星型表的根层级列）
+    single_phcs = {c: _exact_single_col_phc(col_values[c]) for c in non_const_cols}
+    reusable_cols = [c for c in non_const_cols if single_phcs[c] > 0]
+    if not reusable_cols:
+        return OverlapReport(
+            anchor_col=given_anchor,
+            best_anchor_col=given_anchor,
+            anchor_phc=0,
+            fragmented_phc=0,
+            fragmentation_ratio=0.0,
+            best_anchor_fragmentation_ratio=0.0,
+            has_multi_dim_overlap=False,
+            should_enable=False,
+            reason="所有非常数列均无重复取值，不存在可复用的前缀",
+        )
+
+    best_anchor = given_anchor
+    best_ratio = frag_ratio
+    for cand in reusable_cols:
+        others = [c for c in non_const_cols if c != cand]
+        _, _, r = _fragmented_phc_under_anchor(col_values[cand], others, col_values)
+        if r < best_ratio:
+            best_ratio = r
+            best_anchor = cand
+
+    has_overlap = best_ratio >= min_fragmentation_ratio
+    if has_overlap:
+        should_enable = True
+        reason = (
+            f"检测到多维部分重叠（即便以最优首列 {best_anchor!r} 固定排序，"
+            f"仍有 {best_ratio:.1%} >= {min_fragmentation_ratio:.0%} 的跨列共享收益被打散），"
+            "建议开启逐行 field_order"
+        )
+    elif frag_ratio >= min_fragmentation_ratio:
+        should_enable = True
+        reason = (
+            f"当前固定首列 {given_anchor!r} 打散了 {frag_ratio:.1%} 的共享收益"
+            f"（最优首列应为 {best_anchor!r}，碎片化仅 {best_ratio:.1%}），"
+            "允许通过 field_order 纠偏"
+        )
+    else:
+        should_enable = False
+        reason = (
+            f"星型/层级兼容结构（当前首列 {given_anchor!r} 跨列打散率仅 {frag_ratio:.1%} "
+            f"< {min_fragmentation_ratio:.0%}），固定列序已足够，不建议开启 field_order"
+        )
+
+    return OverlapReport(
+        anchor_col=given_anchor,
+        best_anchor_col=best_anchor,
+        anchor_phc=anchor_phc,
+        fragmented_phc=frag_phc,
+        fragmentation_ratio=round(frag_ratio, 4),
+        best_anchor_fragmentation_ratio=round(best_ratio, 4),
+        has_multi_dim_overlap=has_overlap,
+        should_enable=should_enable,
+        reason=reason,
+    )
+
