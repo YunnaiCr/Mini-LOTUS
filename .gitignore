@@ -10,3 +10,5 @@ dist/
 out/
 *.log
 *.tgz
+*.parquet
+data/
