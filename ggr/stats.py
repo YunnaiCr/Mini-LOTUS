@@ -349,13 +349,19 @@ def _fragmented_phc_under_anchor(
     other_cols: Sequence[str],
     col_values: Mapping[str, Sequence[str]],
 ) -> tuple[int, int, float]:
-    """计算以 ``anchor_vals`` 作为固定首列时，其余列被拆散的精确 PHC 总量与占比。"""
+    """计算以 ``anchor_vals`` 作为固定首列时，其余列被拆散的精确 PHC 总量与占比。
+
+    分母取 **所有列的理论收益之并** = 锚点自身 + 各列分桶后保留 + 各列被打散，
+    即 ``ratio = 损失 / 总盘子``。若分母只取 ``anchor + frag``（早期实现），
+    在"长字段几乎全保留"的星型表上会严重虚高（实测 71% vs 真实 0.04%）。
+    """
     anchor_phc = _exact_single_col_phc(anchor_vals)
     buckets: dict[str, list[int]] = defaultdict(list)
     for i, av in enumerate(anchor_vals):
         buckets[av].append(i)
 
     total_frag = 0
+    total_within = 0
     for c in other_cols:
         vals = col_values[c]
         full_phc = _exact_single_col_phc(vals)
@@ -369,9 +375,10 @@ def _fragmented_phc_under_anchor(
             within_phc += sum(
                 (len(v) * len(v)) * (cnt - 1) for v, cnt in sub_counts.items() if cnt > 1
             )
+        total_within += within_phc
         total_frag += max(full_phc - within_phc, 0)
 
-    denom = anchor_phc + total_frag
+    denom = anchor_phc + total_within + total_frag
     ratio = total_frag / denom if denom > 0 else 0.0
     return anchor_phc, total_frag, ratio
 
