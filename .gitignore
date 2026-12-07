@@ -11,3 +11,5 @@ out/
 models/
 *.log
 *.tgz
+*.parquet
+data/

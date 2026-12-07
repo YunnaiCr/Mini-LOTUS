@@ -1,4 +1,4 @@
-"""Exp1–4 一键运行（A10）。
+﻿"""Exp1–4 一键运行（A10）。
 
 四个配置（每次只加一个变量）::
 
@@ -30,7 +30,10 @@ from baselines.router_baseline import keyword_router
 from engine.client import SGLangClient, SGLangConfig
 from engine.metrics import RecordingEngine, RunMetrics, Timer
 from engine.mock import MockEngine
+from ggr import ggr_reorder, ggr_reorder_full
 from ops.sem_filter import make_filter_spec, sem_filter
+
+REORDERERS = {"ggr": ggr_reorder, "ggr-full": ggr_reorder_full, "baseline": sort_by_context}
 
 DEFAULT_PREDICATE = "这条评论是否在表达负面评价（对商品或服务的整体不满）"
 
@@ -105,10 +108,18 @@ def run(
     max_new_tokens: int = 16,
     truth_col: str | None = "sentiment",
     truth_value: str = "negative",
+    reorderer: str = "ggr",
 ) -> RunMetrics:
-    """跑一个实验配置，返回该次的指标。"""
+    """跑一个实验配置，返回该次的指标。
+
+    Args:
+        reorderer: ``"ggr"``（成员 B 的算法）或 ``"baseline"``（朴素排序占位）。
+    """
     cfg = EXPERIMENTS[exp]
     rec = RecordingEngine(engine)
+    if reorderer not in REORDERERS:
+        raise ValueError(f"未知的 reorderer: {reorderer!r}，可选 {sorted(REORDERERS)}")
+    reorder_fn = REORDERERS[reorderer]
 
     if cfg["flush_cache"] and hasattr(engine, "flush_cache"):
         engine.flush_cache()
@@ -120,6 +131,7 @@ def run(
             "exp": exp,
             "use_ggr": cfg["use_ggr"],
             "use_cascade": cfg["use_cascade"],
+            "reorderer": reorderer if cfg["use_ggr"] else None,
             "concurrency": concurrency,
             "max_new_tokens": max_new_tokens,
             "n_rows": len(df),
@@ -133,7 +145,7 @@ def run(
             spec=spec,
             engine=rec,
             use_ggr=cfg["use_ggr"],
-            reorderer=sort_by_context if cfg["use_ggr"] else None,
+            reorderer=reorder_fn if cfg["use_ggr"] else None,
             use_cascade=cfg["use_cascade"],
             router=keyword_router if cfg["use_cascade"] else None,
             concurrency=concurrency,
@@ -166,6 +178,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--truth-col", default="sentiment")
     parser.add_argument("--truth-value", default="negative")
     parser.add_argument("--base-url", default="http://127.0.0.1:30000")
+    parser.add_argument("--reorderer", choices=sorted(REORDERERS), default="ggr",
+                        help="Exp3/4 使用的重排器：ggr（成员 B）或 baseline（朴素排序）")
     parser.add_argument("--out", default="results.jsonl", help="JSONL 输出路径")
     parser.add_argument("--list", action="store_true", help="只列出四个实验配置")
     args = parser.parse_args(argv)
@@ -215,6 +229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_new_tokens=args.max_new_tokens,
         truth_col=args.truth_col,
         truth_value=args.truth_value,
+        reorderer=args.reorderer,
     )
     record = metrics.to_dict()
     print(json.dumps(record, ensure_ascii=False, indent=2))
@@ -226,4 +241,5 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
 
