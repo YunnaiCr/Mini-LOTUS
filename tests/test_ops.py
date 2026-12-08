@@ -1,4 +1,4 @@
-﻿"""语义算子测试（需要 pandas；无 pandas 时自动跳过）。"""
+"""语义算子测试（需要 pandas；无 pandas 时自动跳过）。"""
 
 from __future__ import annotations
 
@@ -121,9 +121,20 @@ class TestFilterSpec(unittest.TestCase):
     def test_prompt_contains_predicate_and_rules(self):
         spec = make_filter_spec("是否在抱怨物流", text_col="review",
                                 context_cols=("category",))
-        self.assertIn("是否在抱怨物流", spec.head)
-        self.assertEqual(spec.default_order(), ("category", "review"))
+        # 默认口径：问题放在 tail（读完数据后再问），head 只留角色与输出格式
+        self.assertIn("是否在抱怨物流", spec.tail)
+        self.assertTrue(spec.tail.rstrip().endswith("JSON："))
         self.assertTrue(spec.head.endswith("内容。"))
+        self.assertEqual(spec.default_order(), ("category", "review"))
+
+    def test_contains_mode_keeps_legacy_head_question(self):
+        spec = make_filter_spec("是否在抱怨物流", text_col="review", mode="contains")
+        self.assertIn("是否在抱怨物流", spec.head)
+        self.assertIn("只要数据中出现", spec.head)
+
+    def test_invalid_mode_raises(self):
+        with self.assertRaises(ValueError):
+            make_filter_spec("x", text_col="review", mode="nope")
 
 
 @unittest.skipUnless(HAS_PANDAS, "需要 pandas")
