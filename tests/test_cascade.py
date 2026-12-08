@@ -151,6 +151,23 @@ class TestCascadeRouter(unittest.TestCase):
             self.assertAlmostEqual(loaded.tau_high, 0.82)
             self.assertEqual(loaded.text_col, "review_text")
 
+    def test_config_marks_unguaranteed_calibration(self):
+        """guaranteed=False 的配置在加载时必须告警，避免被静默使用。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "cascade_cfg.json"
+            router = CascadeRouter(
+                scorer=FixedScorer(self.fixed_scores),
+                tau_low=0.25,
+                tau_high=0.82,
+                guaranteed=False,
+            )
+            router.save_config(cfg_path)
+            with self.assertWarns(RuntimeWarning):
+                loaded = CascadeRouter.from_config(
+                    cfg_path, scorer=FixedScorer(self.fixed_scores)
+                )
+            self.assertIs(loaded.guaranteed, False)
+
     def test_functional_cascade_route_api(self):
         res = cascade_route(self.rows, "是否负面", 0.7, scorer=FixedScorer(self.fixed_scores))
         self.assertIsInstance(res, RouteResult)

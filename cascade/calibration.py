@@ -364,6 +364,7 @@ def calibrate_lotus_hoeffding(
     delta: float = 0.05,
     grid_size: int = 51,
     bound: str = "clopper_pearson",
+    bonferroni: bool = True,
 ) -> CalibrationResult:
     """LOTUS（PVLDB 2025）统计准确率保证双阈值校准。
 
@@ -376,8 +377,8 @@ def calibrate_lotus_hoeffding(
     ------------------
     本函数在**同一批样本**上先搜索阈值、再计算上界，因此这个上界**不是**对新数据的
     严格保证（存在选择偏差 / winner's curse），只能当作"样本内上置信界诊断"。
-    另外网格搜索做了多次比较，严格做法需对 ``delta`` 做 Bonferroni 校正
-    （``delta / len(grid)``）。
+    另外网格搜索做了多次比较：默认用 Bonferroni 把 ``delta`` 摊到每个候选阈值
+    （``delta / (2·len(grid))``），可用 ``bonferroni=False`` 关闭以便与朴素做法对比。
 
     若需要可对外报告的泛化上界，请使用 ``cross_validate_calibration(..., method="lotus")``：
     它在训练折上校准、在**留出的测试折**上计算 UCB。
@@ -395,9 +396,10 @@ def calibrate_lotus_hoeffding(
     base = compute_binary_metrics(labels, labels)
     grid = _candidate_grid(scores, grid_size)
 
-    # 正/负两端各分配 alpha/2 错误预算与 delta/2 显著性水平（Union Bound 严格保证总体 <= alpha）
+    # 正/负两端各分配 alpha/2 错误预算；显著性按候选数做 Bonferroni 校正
     half_alpha = alpha / 2.0
-    half_delta = delta / 2.0
+    n_tests = max(2 * len(grid), 1)
+    half_delta = delta / n_tests if bonferroni else delta / 2.0
 
     best_hi: float | None = None
     for hi in grid:  # 从小到大扫，找到最小合法 tau_high（覆盖最多正样本）
@@ -443,6 +445,8 @@ def calibrate_lotus_hoeffding(
             "bound": bound,
             "alpha": alpha,
             "delta": delta,
+            "bonferroni": bonferroni,
+            "n_tests": 2 * len(grid),
             "n_samples": n,
             "error_rate_ucb": round(ucb_total, 4),
             "statistical_guarantee_met": guaranteed,
