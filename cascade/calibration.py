@@ -364,6 +364,7 @@ def calibrate_lotus_hoeffding(
     delta: float = 0.05,
     grid_size: int = 51,
     bound: str = "clopper_pearson",
+    bonferroni: bool = True,
 ) -> CalibrationResult:
     """LOTUS（PVLDB 2025）统计准确率保证双阈值校准。
 
@@ -371,6 +372,16 @@ def calibrate_lotus_hoeffding(
         * 默认采用精确有限样本二项上置信界 ``bound="clopper_pearson"``（比 Hoeffding
           更紧致，在 500–1000 条评测集上即可在 ``alpha=0.02~0.05`` 下大幅削减调用）；
         * 也支持 ``bound="hoeffding"`` 做对比分析。
+
+    重要（样本内偏差）
+    ------------------
+    本函数在**同一批样本**上先搜索阈值、再计算上界，因此这个上界**不是**对新数据的
+    严格保证（存在选择偏差 / winner's curse），只能当作"样本内上置信界诊断"。
+    另外网格搜索做了多次比较：默认用 Bonferroni 把 ``delta`` 摊到每个候选阈值
+    （``delta / (2·len(grid))``），可用 ``bonferroni=False`` 关闭以便与朴素做法对比。
+
+    若需要可对外报告的泛化上界，请使用 ``cross_validate_calibration(..., method="lotus")``：
+    它在训练折上校准、在**留出的测试折**上计算 UCB。
     """
     if not scores:
         raise ValueError("校准样本不能为空")
@@ -385,9 +396,10 @@ def calibrate_lotus_hoeffding(
     base = compute_binary_metrics(labels, labels)
     grid = _candidate_grid(scores, grid_size)
 
-    # 正/负两端各分配 alpha/2 错误预算与 delta/2 显著性水平（Union Bound 严格保证总体 <= alpha）
+    # 正/负两端各分配 alpha/2 错误预算；显著性按候选数做 Bonferroni 校正
     half_alpha = alpha / 2.0
-    half_delta = delta / 2.0
+    n_tests = max(2 * len(grid), 1)
+    half_delta = delta / n_tests if bonferroni else delta / 2.0
 
     best_hi: float | None = None
     for hi in grid:  # 从小到大扫，找到最小合法 tau_high（覆盖最多正样本）
@@ -433,6 +445,8 @@ def calibrate_lotus_hoeffding(
             "bound": bound,
             "alpha": alpha,
             "delta": delta,
+            "bonferroni": bonferroni,
+            "n_tests": 2 * len(grid),
             "n_samples": n,
             "error_rate_ucb": round(ucb_total, 4),
             "statistical_guarantee_met": guaranteed,
@@ -506,6 +520,7 @@ class CrossValSummary:
     std_oracle_call_rate: float
     mean_f1_drop: float
     folds: tuple[dict[str, Any], ...]
+    mean_holdout_error_ucb: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -517,6 +532,10 @@ class CrossValSummary:
             "std_oracle_call_rate": round(self.std_oracle_call_rate, 4),
             "mean_llm_reduction_rate": round(1.0 - self.mean_oracle_call_rate, 4),
             "mean_f1_drop": round(self.mean_f1_drop, 4),
+            "mean_holdout_error_ucb": (
+                None if self.mean_holdout_error_ucb is None
+                else round(self.mean_holdout_error_ucb, 4)
+            ),
             "folds": list(self.folds),
         }
 
@@ -530,12 +549,25 @@ def cross_validate_calibration(
     max_f1_drop: float = 0.02,
     grid_size: int = 41,
     symmetric: bool = False,
+    method: str = "empirical",
+    alpha: float = 0.05,
+    delta: float = 0.05,
 ) -> CrossValSummary:
     """分层 K-Fold 交叉验证：防止双阈值在校准集上过拟合，输出无偏泛化指标。
 
     每折将 ``(K-1)/K`` 样本作为校准集搜索 ``(tau_low, tau_high)``，
     再在留出的 ``1/K`` 未见测试集上评估端到端 F1 与大模型调用率。
+
+    Args:
+        method: ``"empirical"``（经验搜索）或 ``"lotus"``（Hoeffding/CP 统计校准）。
+            ``"lotus"`` 会在训练折上校准、并在**留出测试折**上计算错误率 UCB，
+            这才是对外可报告的泛化界（样本内的 ``calibrate_lotus_hoeffding``
+            存在选择偏差）。
+        alpha: ``method="lotus"`` 时允许的错误率上限。
+        delta: ``method="lotus"`` 时的显著性水平，也用于留出折 UCB。
     """
+    if method not in ("empirical", "lotus"):
+        raise ValueError("method 只能是 'empirical' 或 'lotus'")
     n = len(scores)
     if n < 2:
         raise ValueError("交叉验证至少需要 2 条样本")
@@ -556,20 +588,30 @@ def cross_validate_calibration(
     accs: list[float] = []
     calls: list[float] = []
     drops: list[float] = []
+    ucbs: list[float] = []
 
     for fold_id in range(k):
         test_set = set(fold_bins[fold_id])
         train_idx = [i for i in range(n) if i not in test_set]
         test_idx = fold_bins[fold_id]
 
-        cal = calibrate_thresholds(
-            [scores[i] for i in train_idx],
-            [oracle_labels[i] for i in train_idx],
-            ground_truth=[truth[i] for i in train_idx],
-            max_f1_drop=max_f1_drop,
-            grid_size=grid_size,
-            symmetric=symmetric,
-        )
+        if method == "lotus":
+            cal = calibrate_lotus_hoeffding(
+                [scores[i] for i in train_idx],
+                [oracle_labels[i] for i in train_idx],
+                alpha=alpha,
+                delta=delta,
+                grid_size=max(2, grid_size // 2),
+            )
+        else:
+            cal = calibrate_thresholds(
+                [scores[i] for i in train_idx],
+                [oracle_labels[i] for i in train_idx],
+                ground_truth=[truth[i] for i in train_idx],
+                max_f1_drop=max_f1_drop,
+                grid_size=grid_size,
+                symmetric=symmetric,
+            )
         test_pt = evaluate_dual_threshold(
             [scores[i] for i in test_idx],
             [oracle_labels[i] for i in test_idx],
@@ -581,6 +623,16 @@ def cross_validate_calibration(
         accs.append(test_pt.accuracy)
         calls.append(test_pt.oracle_call_rate)
         drops.append(test_pt.f1_drop)
+
+        # 留出折上的错误率上界：阈值只由训练折决定，这里的 UCB 不含选择偏差
+        test_scores = [float(scores[i]) for i in test_idx]
+        test_gold = [bool(oracle_labels[i]) for i in test_idx]
+        test_errs = sum(
+            1 for s, y in zip(test_scores, test_gold)
+            if (s >= cal.tau_high and not y) or (s <= cal.tau_low and y)
+        )
+        holdout_ucb = _clopper_pearson_upper_bound(test_errs, len(test_idx), delta)
+        ucbs.append(holdout_ucb)
         fold_records.append(
             {
                 "fold": fold_id + 1,
@@ -590,6 +642,7 @@ def cross_validate_calibration(
                 "test_accuracy": round(test_pt.accuracy, 4),
                 "test_oracle_call_rate": round(test_pt.oracle_call_rate, 4),
                 "test_f1_drop": round(test_pt.f1_drop, 4),
+                "test_error_ucb": round(holdout_ucb, 4),
             }
         )
 
@@ -609,4 +662,5 @@ def cross_validate_calibration(
         std_oracle_call_rate=_std(calls),
         mean_f1_drop=_mean(drops),
         folds=tuple(fold_records),
+        mean_holdout_error_ucb=_mean(ucbs) if ucbs else None,
     )

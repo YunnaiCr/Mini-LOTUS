@@ -18,10 +18,11 @@
 ``ops/sem_filter.py`` 传入单一浮点数 ``threshold``（默认 0.7）：
     1. 若路由器未配置校准后的非对称双阈值（``tau_low / tau_high`` 为 ``None``），
        自动按置信度下界映射为对称双阈值：
-       * 当 ``threshold >= 0.5`` 时，``tau_high = threshold``，``tau_low = 1.0 - threshold``；
-       * 当 ``threshold < 0.5`` 时，视作保守退化（等价于 ``1.0 - threshold``）。
-       * 特别地，``threshold >= 1.0`` 时全部交大模型复核（0 拦截），
-         ``threshold <= 0.5`` 时全部由小模型直接决定（100% 拦截）。
+       * ``0.5 < threshold < 1.0`` 时，``tau_high = threshold``，``tau_low = 1.0 - threshold``；
+       * ``threshold >= 1.0`` 时用哨兵值 ``(-1, 2)``，全部交大模型复核（0 拦截）；
+       * ``threshold <= 0.5`` 时 **抛 ValueError**：``tau_low == tau_high`` 会让中间带宽度归零，
+         级联退化成纯代理模型（100% 拦截、0 次大模型调用），属于静默的质量崩塌，
+         因此拒绝执行而不是悄悄兜底。
     2. 若通过评测集校准设置了 ``calibrated_thresholds=(tau_low, tau_high)``（或从 JSON 加载），
        在 ``use_calibrated=True`` 时优先采用校准后的非对称双阈值，最大化省调用效果。
 """
@@ -30,6 +31,7 @@ from __future__ import annotations
 
 import json
 import time
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -86,9 +88,16 @@ def resolve_thresholds(
     if tau_low is not None or tau_high is not None:
         lo = 0.0 if tau_low is None else float(tau_low)
         hi = 1.0 if tau_high is None else float(tau_high)
-        if not (0.0 <= lo <= hi <= 1.0):
+        if not (0.0 <= lo < hi <= 1.0):
+            hint = ""
+            if lo >= hi:
+                hint = (
+                    "；注意 lo == hi 会让不确定带宽度归零、完全跳过级联的大模型复核。"
+                    "若这是校准器输出的结果，说明校准集上代理模型没有犯错，"
+                    "请换更大或更难的校准集后重试。"
+                )
             raise ValueError(
-                f"双阈值必须满足 0 <= tau_low <= tau_high <= 1，收到 ({lo}, {hi})"
+                f"双阈值必须满足 0 <= tau_low < tau_high <= 1，收到 ({lo}, {hi}){hint}"
             )
         return lo, hi
 
@@ -96,10 +105,15 @@ def resolve_thresholds(
     if t < 0.0 or t > 1.0:
         raise ValueError(f"threshold 必须在 [0.0, 1.0] 范围内，收到 {t}")
     if t >= 1.0:
-        # 严格全交大模型（没有任何分数满足 s > 1 或 s < 0 的高置信条件，特判用 (0-, 1+) 语义）
+        # 哨兵值：任何分数都不满足 s >= 2 或 s <= -1，等价于"全部交大模型复核"
         return -1.0, 2.0
     if t <= 0.5:
-        return 0.5, 0.5
+        raise ValueError(
+            f"threshold 必须 > 0.5，收到 {t}。"
+            "0.5 会把中间带压成 0（tau_low == tau_high），"
+            "导致级联完全跳过对大模型的复核、退化成纯代理模型；"
+            "想要全部交大模型请用 1.0，想少送请用 0.6~0.7。"
+        )
     return round(1.0 - t, 10), t
 
 
@@ -128,6 +142,7 @@ class CascadeRouter:
         tau_high: float | None = None,
         use_calibrated: bool = True,
         enable_cache: bool = False,
+        guaranteed: bool | None = None,
     ) -> None:
         self.scorer: ProxyScorer = scorer if scorer is not None else MockScorer()
         self.text_col = text_col
@@ -136,6 +151,8 @@ class CascadeRouter:
         self.tau_high = tau_high
         self.use_calibrated = use_calibrated
         self.enable_cache = enable_cache
+        # None = 未知（未做统计校准）；False = 校准未能满足统计目标（会告警）
+        self.guaranteed = guaranteed
         self._score_cache: dict[tuple[str, str], float] = {}
         self.last_stats: RouteStats | None = None
         self.last_scores: list[float] = []
@@ -249,6 +266,7 @@ class CascadeRouter:
             "tau_low": self.tau_low,
             "tau_high": self.tau_high,
             "use_calibrated": self.use_calibrated,
+            "guaranteed": self.guaranteed,
         }
         if metadata:
             payload["metadata"] = dict(metadata)
@@ -265,6 +283,14 @@ class CascadeRouter:
         enable_cache: bool = False,
     ) -> "CascadeRouter":
         data = json.loads(Path(path).read_text(encoding="utf-8"))
+        guaranteed = data.get("guaranteed")
+        if guaranteed is False:
+            warnings.warn(
+                f"{path} 的校准结果标记为 guaranteed=False（未满足统计精度目标），"
+                "该配置的大模型调用率下限和精度都不受保证，请谨慎使用。",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return cls(
             scorer=scorer,
             text_col=data.get("text_col", "review_text"),
@@ -273,6 +299,7 @@ class CascadeRouter:
             tau_high=data.get("tau_high"),
             use_calibrated=bool(data.get("use_calibrated", True)),
             enable_cache=enable_cache,
+            guaranteed=guaranteed,
         )
 
 
