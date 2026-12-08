@@ -1,4 +1,4 @@
-﻿"""Exp1–4 一键运行（A10）。
+"""Exp1–4 一键运行（A10）。
 
 四个配置（每次只加一个变量）::
 
@@ -136,6 +136,14 @@ def run(
             "max_new_tokens": max_new_tokens,
             "n_rows": len(df),
             "predicate": predicate,
+            "truth_col": truth_col,
+            "truth_value": truth_value,
+            "truth_caveat": (
+                "accuracy/precision/recall/F1 均相对数据列 "
+                f"{truth_col!r} == {truth_value!r} 计算，"
+                "不等价于人工标注准确率；若该列由星级等廉价代理派生，"
+                "跨模型比较会被标签噪声影响。"
+            ),
         },
     )
 

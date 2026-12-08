@@ -98,15 +98,23 @@ class TestCascadeRouter(unittest.TestCase):
         self.assertEqual(all_llm.confident_mask, (False, False, False, False))
         self.assertEqual(all_llm.rest_idx, (0, 1, 2, 3))
 
-        # threshold=0.5 -> 全部由小模型定
-        all_proxy = router(self.rows, "q", threshold=0.5)
-        self.assertEqual(all_proxy.confident_mask, (True, True, True, True))
-        self.assertEqual(all_proxy.rest_idx, ())
+        # threshold=0.5 -> 拒绝执行：tau_low == tau_high 会静默跳过全部大模型复核
+        with self.assertRaises(ValueError):
+            router(self.rows, "q", threshold=0.5)
+        with self.assertRaises(ValueError):
+            router(self.rows, "q", threshold=0.3)
+
+        # threshold=0.6 仍然可用，且 rest_idx 与 mask 自洽
+        some = router(self.rows, "q", threshold=0.6)
+        self.assertEqual(len(some.rest_idx), sum(1 for m in some.confident_mask if not m))
 
         with self.assertRaises(ValueError):
             resolve_thresholds(1.5)
         with self.assertRaises(ValueError):
             resolve_thresholds(0.7, tau_low=0.8, tau_high=0.2)
+        # 显式双阈值也不允许退化（lo == hi → 0 次大模型调用）
+        with self.assertRaises(ValueError):
+            resolve_thresholds(0.7, tau_low=0.48, tau_high=0.48)
 
     def test_empty_rows(self):
         router = CascadeRouter(scorer=MockScorer())
