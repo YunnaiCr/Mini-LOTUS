@@ -35,12 +35,31 @@ FILTER_SCHEMA: dict[str, Any] = {
 }
 
 
+# 判定口径（mode）：
+#   overall  —— 依据整条文本的语义判断"整体上是否满足条件"（默认）
+#   contains —— 只要出现与条件相符的表述就判 true（旧行为，保留用于对照实验）
+_FILTER_RULES: dict[str, str] = {
+    "overall": (
+        "判断规则：只依据文本的语义，判断整条内容**整体上**是否满足该条件。"
+        "整体满足判 true；只是局部提及而整体不满足判 false"
+        "（例如条件若为“整体不满”，则仅提到个别缺点但整体满意应判 false）。"
+        "不要因为出现个别字眼就判 true；信息不足或无法判断时判 false。"
+    ),
+    "contains": (
+        "判断规则：只依据给定条件判断，不要臆测；"
+        "只要数据中出现与条件相符的明确表述就判 true（哪怕只涉及一部分），"
+        "不要因为语气委婉或只是局部抱怨就判 false；完全无法判断时判 false。"
+    ),
+}
+
+
 def make_filter_spec(
     predicate: str,
     *,
     text_col: str,
     context_cols: Sequence[str] = (),
     extra_rules: str = "",
+    mode: str = "overall",
 ) -> PromptSpec:
     """按一句自然语言谓词生成 filter 的 prompt 模板。
 
@@ -49,12 +68,12 @@ def make_filter_spec(
         text_col: 被判断的自由文本列（放最后，高基数）。
         context_cols: 低基数列（放前面，利于前缀复用），例如商品/类目。
         extra_rules: 追加的判定规则。
+        mode: 判定口径。``"overall"``（默认）依据整体语义判断；
+            ``"contains"`` 是旧行为"出现即 true"，仅用于对照实验。
     """
-    rules = (
-        "判断规则：只依据给定条件判断，不要臆测；"
-        "只要数据中出现与条件相符的明确表述就判 true（哪怕只涉及一部分），"
-        "不要因为语气委婉或只是局部抱怨就判 false；完全无法判断时判 false。"
-    )
+    if mode not in _FILTER_RULES:
+        raise ValueError(f"mode 只能是 {sorted(_FILTER_RULES)}，收到 {mode!r}")
+    rules = _FILTER_RULES[mode]
     if extra_rules:
         rules += extra_rules
     head = (
