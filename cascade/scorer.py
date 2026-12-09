@@ -27,6 +27,7 @@ import hashlib
 import json
 import math
 import urllib.request
+from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
 
 __all__ = [
@@ -290,6 +291,8 @@ class SmallLLMScorer:
         prompt_template: str | None = None,
         timeout_s: float = 60.0,
         local_files_only: bool = False,
+        top_logprobs_num: int = 50,
+        tokenizer_path: str | None = None,
     ) -> None:
         if backend not in ("hf", "sglang"):
             raise ValueError("backend 只能是 'hf' 或 'sglang'")
@@ -301,6 +304,13 @@ class SmallLLMScorer:
         self.max_length = max_length
         self.prompt_template = prompt_template or self.DEFAULT_TEMPLATE
         self.timeout_s = timeout_s
+        self.top_logprobs_num = max(1, int(top_logprobs_num))
+        # SGLang 的 top_logprobs 条目里 token_text 常为 null，只能按 token id 匹配；
+        # 传入 tokenizer.json 时预先解析出 Yes/No 的 id 集合。
+        self._yes_tok_ids: set[int] = set()
+        self._no_tok_ids: set[int] = set()
+        if tokenizer_path:
+            self._load_token_ids(tokenizer_path)
 
         if backend == "hf":
             try:
@@ -342,6 +352,17 @@ class SmallLLMScorer:
                 prompt_template is None
                 and getattr(self._tokenizer, "chat_template", None)
             )
+
+    def _load_token_ids(self, tokenizer_path: str) -> None:
+        """从 tokenizer.json 的 vocab 中解析 Yes/No 的 token id。"""
+        try:
+            vocab = json.loads(Path(tokenizer_path).read_text(encoding="utf-8"))["model"]["vocab"]
+        except Exception:  # noqa: BLE001
+            return
+        yes_words = ("Yes", " Yes", "yes", " yes", "YES", " YES", "True", " true", "是")
+        no_words = ("No", " No", "no", " no", "NO", " NO", "False", " false", "否")
+        self._yes_tok_ids = {int(vocab[w]) for w in yes_words if w in vocab}
+        self._no_tok_ids = {int(vocab[w]) for w in no_words if w in vocab}
 
     def _collect_token_ids(self, candidates: Sequence[str]) -> list[int]:
         ids: list[int] = []
@@ -414,7 +435,7 @@ class SmallLLMScorer:
             "text": prompt,
             "sampling_params": {"max_new_tokens": 1, "temperature": 0.0},
             "return_logprob": True,
-            "top_logprobs_num": 5,
+            "top_logprobs_num": self.top_logprobs_num,
         }
         req = urllib.request.Request(
             f"{self.base_url}/generate",
@@ -428,11 +449,26 @@ class SmallLLMScorer:
         meta = parsed.get("meta_info") or {}
         top_lps = meta.get("output_top_logprobs") or []
         if top_lps and isinstance(top_lps[0], list):
+            # 优先按 token id 匹配（SGLang 的 token_text 常为 null）
+            if self._yes_tok_ids and self._no_tok_ids:
+                p_yes = p_no = 0.0
+                for item in top_lps[0]:
+                    if not isinstance(item, (list, tuple)) or len(item) < 2:
+                        continue
+                    lp, tid = float(item[0]), int(item[1])
+                    if tid in self._yes_tok_ids:
+                        p_yes += math.exp(lp)
+                    elif tid in self._no_tok_ids:
+                        p_no += math.exp(lp)
+                if p_yes + p_no > 0:
+                    return p_yes / (p_yes + p_no)
+                return 0.5
+
             yes_lps: list[float] = []
             no_lps: list[float] = []
             for item in top_lps[0]:
-                # SGLang top_logprobs 条目格式通常为 [logprob, token_id, token_text]
-                if len(item) >= 3:
+                # 兼容 [logprob, token_id, token_text] 且 text 非空的后端
+                if len(item) >= 3 and item[2] is not None:
                     lp, tok_text = float(item[0]), str(item[2]).strip().lower()
                     if tok_text in ("yes", "true", "是"):
                         yes_lps.append(lp)

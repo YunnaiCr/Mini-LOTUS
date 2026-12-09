@@ -1,4 +1,4 @@
-﻿"""Exp1–4 一键运行（A10）。
+"""Exp1–4 一键运行（A10）。
 
 四个配置（每次只加一个变量）::
 
@@ -115,6 +115,7 @@ def build_router(args: argparse.Namespace, text_col: str):
         backend="sglang",
         base_url=args.proxy_url,
         batch_size=16,
+        tokenizer_path=args.proxy_tokenizer,
     )
     if args.cascade_config:
         return CascadeRouter.from_config(args.cascade_config, scorer=scorer)
@@ -230,6 +231,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="代理模型服务地址；与 --base-url 相同则代理即兜底模型")
     parser.add_argument("--proxy-model", default="Qwen2.5-7B-Instruct",
                         help="代理模型名（仅用于日志/配置记录）")
+    parser.add_argument("--proxy-tokenizer", default=None,
+                        help="代理模型的 tokenizer.json（SGLang 的 logprob 无 token 文本，需按 id 匹配）")
     parser.add_argument("--cascade-config", default=None,
                         help="校准后的阈值 JSON（C 的 save_config 产物）")
     parser.add_argument("--out", default="results.jsonl", help="JSONL 输出路径")
