@@ -282,7 +282,8 @@ class CascadeRouter:
         scorer: ProxyScorer | None = None,
         enable_cache: bool = False,
     ) -> "CascadeRouter":
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        # utf-8-sig：兼容 Windows 下带 BOM 的配置文件
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         guaranteed = data.get("guaranteed")
         if guaranteed is False:
             warnings.warn(
