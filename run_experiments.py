@@ -1,4 +1,4 @@
-"""Exp1–4 一键运行（A10）。
+﻿"""Exp1–4 一键运行（A10）。
 
 四个配置（每次只加一个变量）::
 
@@ -27,11 +27,14 @@ from typing import Any, Sequence
 
 from baselines.reorder_baseline import sort_by_context
 from baselines.router_baseline import keyword_router
+from cascade import CascadeRouter, MockScorer, SmallLLMScorer
 from engine.client import SGLangClient, SGLangConfig
 from engine.metrics import RecordingEngine, RunMetrics, Timer
 from engine.mock import MockEngine
 from ggr import ggr_reorder, ggr_reorder_full
 from ops.sem_filter import make_filter_spec, sem_filter
+
+ROUTERS = ("cascade", "keyword", "mock")
 
 REORDERERS = {"ggr": ggr_reorder, "ggr-full": ggr_reorder_full, "baseline": sort_by_context}
 
@@ -57,14 +60,14 @@ EXPERIMENTS: dict[int, dict[str, Any]] = {
         "use_ggr": True,
         "use_cascade": False,
         "flush_cache": True,
-        "note": "基线排序器（待 B 替换）",
+        "note": "GGR 行重排（成员 B，--reorderer baseline 可对照）",
     },
     4: {
         "name": "Exp4 +GGR +Cascade",
         "use_ggr": True,
         "use_cascade": True,
         "flush_cache": True,
-        "note": "基线排序 + 关键词级联（待 B/C 替换）",
+        "note": "GGR 行重排 + 代理级联（成员 C，--router keyword 可对照）",
     },
 }
 
@@ -96,6 +99,28 @@ def build_engine(args: argparse.Namespace):
     )
 
 
+def build_router(args: argparse.Namespace, text_col: str):
+    """构造级联路由器（C 的模块）。
+
+    ``--router cascade``（默认）用 7B 作代理、``--proxy-url`` 指向代理服务；
+    代理与兜底是同一个服务时，节省的只是"送给引擎的请求数"，
+    真实部署应把 ``--proxy-url`` 指到更小的模型。
+    """
+    if args.router == "keyword":
+        return keyword_router
+    if args.router == "mock":
+        return CascadeRouter(scorer=MockScorer(), text_col=text_col)
+    scorer = SmallLLMScorer(
+        args.proxy_model,
+        backend="sglang",
+        base_url=args.proxy_url,
+        batch_size=16,
+    )
+    if args.cascade_config:
+        return CascadeRouter.from_config(args.cascade_config, scorer=scorer)
+    return CascadeRouter(scorer=scorer, text_col=text_col)
+
+
 def run(
     exp: int,
     df: Any,
@@ -109,17 +134,22 @@ def run(
     truth_col: str | None = "sentiment",
     truth_value: str = "negative",
     reorderer: str = "ggr",
+    router: Any | None = None,
 ) -> RunMetrics:
     """跑一个实验配置，返回该次的指标。
 
     Args:
         reorderer: ``"ggr"``（成员 B 的算法）或 ``"baseline"``（朴素排序占位）。
+        router: 级联路由器（成员 C 的 ``CascadeRouter`` 或 ``keyword_router`` 基线）；
+            Exp4 需要它，其它配置忽略。
     """
     cfg = EXPERIMENTS[exp]
     rec = RecordingEngine(engine)
     if reorderer not in REORDERERS:
         raise ValueError(f"未知的 reorderer: {reorderer!r}，可选 {sorted(REORDERERS)}")
     reorder_fn = REORDERERS[reorderer]
+    if cfg["use_cascade"] and router is None:
+        raise ValueError("Exp4 需要级联路由器，请用 --router 指定")
 
     if cfg["flush_cache"] and hasattr(engine, "flush_cache"):
         engine.flush_cache()
@@ -155,7 +185,7 @@ def run(
             use_ggr=cfg["use_ggr"],
             reorderer=reorder_fn if cfg["use_ggr"] else None,
             use_cascade=cfg["use_cascade"],
-            router=keyword_router if cfg["use_cascade"] else None,
+            router=router,
             concurrency=concurrency,
             max_new_tokens=max_new_tokens,
             return_mask=True,
@@ -164,6 +194,12 @@ def run(
     metrics.wall_s = timer.elapsed
     metrics.n_rows = len(df)
     metrics.add(rec.results)
+
+    # 级联路由统计（C 的 CascadeRouter 会记录 last_stats）
+    stats = getattr(router, "last_stats", None)
+    if cfg["use_cascade"] and stats is not None:
+        metrics.config["router"] = getattr(router, "name", type(router).__name__)
+        metrics.config["route"] = stats.to_dict()
 
     if truth_col and truth_col in getattr(df, "columns", []):
         truth = [bool(v) for v in df[truth_col].eq(truth_value).tolist()]
@@ -188,6 +224,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--base-url", default="http://127.0.0.1:30000")
     parser.add_argument("--reorderer", choices=sorted(REORDERERS), default="ggr",
                         help="Exp3/4 使用的重排器：ggr（成员 B）或 baseline（朴素排序）")
+    parser.add_argument("--router", choices=ROUTERS, default="cascade",
+                        help="Exp4 使用的级联路由器：cascade（成员 C）/keyword（基线）/mock")
+    parser.add_argument("--proxy-url", default="http://127.0.0.1:30000",
+                        help="代理模型服务地址；与 --base-url 相同则代理即兜底模型")
+    parser.add_argument("--proxy-model", default="Qwen2.5-7B-Instruct",
+                        help="代理模型名（仅用于日志/配置记录）")
+    parser.add_argument("--cascade-config", default=None,
+                        help="校准后的阈值 JSON（C 的 save_config 产物）")
     parser.add_argument("--out", default="results.jsonl", help="JSONL 输出路径")
     parser.add_argument("--list", action="store_true", help="只列出四个实验配置")
     args = parser.parse_args(argv)
@@ -227,6 +271,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"服务不可用：{args.base_url}")
         return 1
 
+    router = None
+    if EXPERIMENTS[args.exp]["use_cascade"]:
+        router = build_router(args, args.col)
+        print(f"级联路由器：{args.router}（代理 {args.proxy_url}）", file=sys.stderr)
+
     metrics = run(
         args.exp, df,
         engine=engine,
@@ -238,6 +287,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         truth_col=args.truth_col,
         truth_value=args.truth_value,
         reorderer=args.reorderer,
+        router=router,
     )
     record = metrics.to_dict()
     print(json.dumps(record, ensure_ascii=False, indent=2))
