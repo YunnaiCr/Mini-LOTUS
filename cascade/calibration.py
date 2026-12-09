@@ -251,9 +251,10 @@ def calibrate_thresholds(
     base = compute_binary_metrics([bool(v) for v in oracle_labels], [bool(v) for v in truth])
 
     grid = _candidate_grid(scores, grid_size)
-    # 始终包含全走大模型的保底解
+    # 始终包含全走大模型的保底解；注意阈值必须用哨兵 (-1, 2)，
+    # 不能用 (0, 1)——后者会把分数恰好为 0/1 的行截断成高置信
     best_point = evaluate_dual_threshold(scores, oracle_labels, -1.0, 2.0, ground_truth=truth)
-    best_pair = (0.0, 1.0)
+    best_pair = (-1.0, 2.0)
 
     pairs: list[tuple[float, float]] = []
     # 当分数自然分布在 0.5 两侧时，约束 tau_low <= 0.5 <= tau_high，防止小样本搜索过拟合
